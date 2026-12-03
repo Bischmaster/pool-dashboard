@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pool-Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root{ --bg:#f5f4ef; --card:#fff; --ink:#2c2c2a; --mut:#6b6a64; --line:#e3e1d8;
+         --teal:#0f6e56; --blue:#185fa5; --amber:#b5742e; --red:#a32d2d; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink);
+        background:var(--bg); padding:18px; }
+  h1{ font-size:20px; font-weight:600; margin:0 0 2px; }
+  .sub{ color:var(--mut); font-size:13px; margin-bottom:16px; }
+  .tiles{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:18px; }
+  .tile{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .tile .lbl{ font-size:12px; color:var(--mut); margin-bottom:4px; }
+  .tile .val{ font-size:24px; font-weight:600; }
+  .tile .unit{ font-size:14px; color:var(--mut); font-weight:400; margin-left:2px; }
+  .card{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:16px; }
+  .card h2{ font-size:15px; font-weight:600; margin:0 0 10px; }
+  canvas{ max-height:300px; }
+  .foot{ color:var(--mut); font-size:12px; }
+  .link{ color:var(--teal); font-size:13px; cursor:pointer; text-decoration:underline; }
+  .gate{ max-width:420px; margin:6vh auto; background:var(--card); border:1px solid var(--line);
+         border-radius:14px; padding:24px; }
+  .gate h2{ margin:0 0 4px; font-size:18px; }
+  .gate p{ color:var(--mut); font-size:13px; margin:0 0 16px; }
+  label{ display:block; font-size:13px; color:var(--mut); margin:12px 0 4px; }
+  input{ width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:15px; }
+  button{ margin-top:16px; width:100%; padding:11px; border:none; border-radius:8px; background:var(--teal);
+          color:#fff; font-size:15px; font-weight:500; cursor:pointer; }
+  button.alt{ background:transparent; color:var(--teal); border:1px solid var(--line); margin-top:8px; }
+  .err{ color:var(--red); font-size:13px; margin-top:8px; min-height:16px; }
+  .hidden{ display:none; }
+</style>
+</head>
+<body>
+
+<!-- ============ GATE (Setup / PIN) ============ -->
+<div id="gate" class="gate">
+  <div id="setup" class="hidden">
+    <h2>Ersteinrichtung</h2>
+    <p>Einmalig auf diesem Gerät. Daten bleiben lokal in deinem Browser.</p>
+    <label>CSV-URL deines Google Sheets (leer = Demo)</label>
+    <input id="s_url" placeholder="https://docs.google.com/…/pub?output=csv">
+    <label>PIN festlegen (min. 4 Zeichen)</label>
+    <input id="s_pin" type="password" placeholder="PIN">
+    <button onclick="saveSetup()">Speichern &amp; starten</button>
+    <button class="alt" onclick="runDemo()">Nur Demo ansehen</button>
+    <div class="err" id="s_err"></div>
+  </div>
+  <div id="lock" class="hidden">
+    <h2>Pool-Dashboard</h2>
+    <p>PIN eingeben.</p>
+    <label>PIN</label>
+    <input id="l_pin" type="password" placeholder="PIN" onkeydown="if(event.key==='Enter')unlock()">
+    <button onclick="unlock()">Entsperren</button>
+    <button class="alt" onclick="runDemo()">Nur Demo ansehen</button>
+    <button class="alt" onclick="resetCfg()">Einstellungen zurücksetzen</button>
+    <div class="err" id="l_err"></div>
+  </div>
+</div>
+
+<!-- ============ DASHBOARD ============ -->
+<div id="app" class="hidden">
+  <h1>Pool-Wärmehaushalt</h1>
+  <div class="sub"><span id="status">Lade …</span> · <span class="link" onclick="openSettings()">Einstellungen</span></div>
+  <div class="tiles" id="tiles"></div>
+  <div class="card"><h2>Temperaturen (°C)</h2><canvas id="chartTemp"></canvas></div>
+  <div class="card"><h2>Heizung</h2><canvas id="chartHeat"></canvas></div>
+  <div class="foot" id="foot"></div>
+</div>
+
+<script>
+const REFRESH_MS = 60000;
+const KEY = "poolcfg_v1";
+let chartTemp, chartHeat, timer;
+
+// ---------- Config (localStorage, mit try/catch) ----------
+function getCfg(){ try{ return JSON.parse(localStorage.getItem(KEY)) || {}; }catch(e){ return {}; } }
+function setCfg(c){ try{ localStorage.setItem(KEY, JSON.stringify(c)); }catch(e){} }
+function hash(s){ let h=5381; for(let i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))>>>0; return h.toString(16); }
+
+function show(id){ ["setup","lock"].forEach(x=>document.getElementById(x).classList.add("hidden"));
+  if(id){ document.getElementById("gate").classList.remove("hidden"); document.getElementById(id).classList.remove("hidden"); } }
+
+function boot(){
+  const c = getCfg();
+  if(!c.pin){ show("setup"); } else { show("lock"); document.getElementById("l_pin").focus(); }
+}
+function saveSetup(){
+  const url = document.getElementById("s_url").value.trim();
+  const pin = document.getElementById("s_pin").value;
+  if(pin.length<4){ document.getElementById("s_err").textContent="PIN zu kurz."; return; }
+  setCfg({ url, pin:hash(pin) });
+  startApp(url);
+}
+function unlock(){
+  const c = getCfg();
+  if(hash(document.getElementById("l_pin").value)===c.pin){ startApp(c.url); }
+  else document.getElementById("l_err").textContent="Falscher PIN.";
+}
+function resetCfg(){ setCfg({}); show("setup"); }
+function openSettings(){ const c=getCfg(); document.getElementById("s_url").value=c.url||"";
+  document.getElementById("s_pin").value=""; document.getElementById("app").classList.add("hidden");
+  if(timer) clearInterval(timer); show("setup"); }
+function runDemo(){ startApp("", true); }
+
+function startApp(url, demo){
+  document.getElementById("gate").classList.add("hidden");
+  document.getElementById("app").classList.remove("hidden");
+  window.__url = url; window.__demo = demo;
+  load(); if(timer) clearInterval(timer); timer=setInterval(load, REFRESH_MS);
+}
+
+// ---------- Daten ----------
+function parseCSV(text){
+  const lines = text.trim().split(/\r?\n/);
+  return lines.slice(1).map(l=>l.split(",")).map(r=>({
+    t:r[0], tw1:parseFloat(r[1]), tw2:parseFloat(r[2]), air:parseFloat(r[3]),
+    rh:parseFloat(r[4]), w:parseFloat(r[5]), kwh:parseFloat(r[6]), date:parseDate(r[0])
+  })).filter(x=>!isNaN(x.tw1));
+}
+function parseDate(s){ if(!s) return null; let d=new Date(s); if(!isNaN(d)) return d;
+  const m=s.match(/(\d{1,2})\.(\d{1,2})\.(\d{2,4})[ ,]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  return m? new Date(+((m[3].length===2?"20":"")+m[3]),m[2]-1,+m[1],+m[4],+m[5],+(m[6]||0)) : null; }
+
+function demoData(){
+  const out=[]; const now=Date.now(); let kwh=14.0, tw=29.0;
+  for(let i=288;i>=0;i--){ const date=new Date(now-i*5*60000); const heating=(date.getHours()%6===0)?4000:0;
+    tw += heating>0?0.06:-0.009; kwh += heating*5/60/1000;
+    out.push({ date, t:date.toISOString(), tw1:+tw.toFixed(2), tw2:+(tw-0.3).toFixed(2),
+      air:+(10+2*Math.sin(i/20)).toFixed(1), rh:+(60+8*Math.sin(i/15)).toFixed(0), w:heating, kwh:+kwh.toFixed(3) }); }
+  return out;
+}
+function slopePerDay(rows){ const p=rows.filter(r=>r.date).slice(-288); if(p.length<5) return null;
+  const t0=p[0].date.getTime(), xs=p.map(r=>(r.date.getTime()-t0)/864e5), ys=p.map(r=>r.tw1), n=xs.length;
+  const sx=xs.reduce((a,b)=>a+b,0), sy=ys.reduce((a,b)=>a+b,0), sxx=xs.reduce((a,b)=>a+b*b,0),
+        sxy=xs.reduce((a,b,i)=>a+b*ys[i],0); return (n*sxy-sx*sy)/(n*sxx-sx*sx); }
+function tile(l,v,u){ return `<div class="tile"><div class="lbl">${l}</div><div class="val">${v}<span class="unit">${u||''}</span></div></div>`; }
+
+function render(rows){
+  const last=rows[rows.length-1], slope=slopePerDay(rows);
+  document.getElementById("tiles").innerHTML =
+      tile("Wasser oben",last.tw1.toFixed(1),"°C")+tile("Wasser tief",last.tw2.toFixed(1),"°C")
+    + tile("Luft",last.air.toFixed(1),"°C")+tile("Luftfeuchte",last.rh.toFixed(0),"%")
+    + tile("Heizleistung",(last.w>=0?last.w.toFixed(0):"–"),"W")+tile("Energie gesamt",(last.kwh>=0?last.kwh.toFixed(2):"–"),"kWh")
+    + tile("Trend (24 h)",slope!=null?((slope>0?"+":"")+slope.toFixed(2)):"–","°C/Tag");
+  const labels=rows.map(r=>r.date?r.date.toLocaleString("de-DE",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):r.t);
+  const common={ responsive:true, interaction:{mode:"index",intersect:false}, plugins:{legend:{position:"bottom"}} };
+  if(chartTemp)chartTemp.destroy(); if(chartHeat)chartHeat.destroy();
+  chartTemp=new Chart(document.getElementById("chartTemp"),{ type:"line",
+    data:{labels,datasets:[
+      {label:"Wasser oben",data:rows.map(r=>r.tw1),borderColor:"#0f6e56",tension:.3,pointRadius:0,borderWidth:2},
+      {label:"Wasser tief",data:rows.map(r=>r.tw2),borderColor:"#1d9e75",tension:.3,pointRadius:0,borderWidth:1.5,borderDash:[4,3]},
+      {label:"Luft",data:rows.map(r=>r.air),borderColor:"#185fa5",tension:.3,pointRadius:0,borderWidth:1.5}]},
+    options:{...common, scales:{x:{ticks:{maxTicksLimit:8}},y:{title:{display:true,text:"°C"}}}} });
+  chartHeat=new Chart(document.getElementById("chartHeat"),{ type:"line",
+    data:{labels,datasets:[
+      {label:"Heizleistung (W)",data:rows.map(r=>r.w>=0?r.w:null),borderColor:"#b5742e",backgroundColor:"rgba(181,116,46,.15)",fill:true,stepped:true,pointRadius:0,borderWidth:1.5,yAxisID:"yW"},
+      {label:"Energie (kWh)",data:rows.map(r=>r.kwh>=0?r.kwh:null),borderColor:"#a32d2d",tension:.3,pointRadius:0,borderWidth:2,yAxisID:"yE"}]},
+    options:{...common, scales:{x:{ticks:{maxTicksLimit:8}},
+      yW:{position:"left",title:{display:true,text:"W"},beginAtZero:true},
+      yE:{position:"right",title:{display:true,text:"kWh"},grid:{drawOnChartArea:false}}}} });
+  document.getElementById("status").textContent="Stand: "+(last.date?last.date.toLocaleString("de-DE"):last.t)+" · "+rows.length+" Punkte"+(window.__demo?" (Demo)":"");
+  document.getElementById("foot").textContent="Trend = lineare Regression der Oberflächentemperatur über 24 h. Mit/ohne Abdeckung vergleichen = gemessener Dämmeffekt.";
+}
+
+async function load(){
+  try{
+    let rows;
+    if(window.__url && !window.__demo){
+      const u=window.__url; const res=await fetch(u+(u.includes("?")?"&":"?")+"_="+Date.now());
+      rows=parseCSV(await res.text());
+    } else rows=demoData();
+    if(rows.length) render(rows);
+    else document.getElementById("status").textContent="Noch keine Daten.";
+  }catch(e){ document.getElementById("status").textContent="Fehler: "+e.message+" (CSV evtl. nicht veröffentlicht / CORS)."; }
+}
+
+boot();
+</script>
+</body>
+</html>
